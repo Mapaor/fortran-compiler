@@ -22,19 +22,64 @@ export interface LFortranModule {
     analyzePath: (path: string) => { exists: boolean };
   };
   callMain?: (args: string[]) => void;
+  ccall?: (funcName: string, returnType: string, argTypes: string[], args: any[]) => any;
+  cwrap?: (funcName: string, returnType: string, argTypes: string[]) => (...args: any[]) => any;
   onRuntimeInitialized?: () => void;
   print?: (text: string) => void;
   printErr?: (text: string) => void;
-  // Alternative methods that might be available
-  ccall?: (name: string, returnType: string, argTypes: string[], args: any[]) => any;
-  cwrap?: (name: string, returnType: string, argTypes: string[]) => (...args: any[]) => any;
-  setValue?: (ptr: number, value: number, type: string) => void;
-  getValue?: (ptr: number, type: string) => number;
-  UTF8ToString?: (ptr: number) => string;
-  stringToUTF8?: (str: string, ptr: number, maxBytesToRead: number) => void;
+  // Add any other properties that might be available
+  [key: string]: any;
+}
+
+// Simple in-memory filesystem for when FS is not available
+class SimpleFS {
+  private files: Map<string, string> = new Map();
+
+  writeFile(path: string, content: string): void {
+    this.files.set(path, content);
+  }
+
+  readFile(path: string): string {
+    const content = this.files.get(path);
+    if (content === undefined) {
+      throw new Error(`File not found: ${path}`);
+    }
+    return content;
+  }
+
+  readdir(path: string): string[] {
+    if (path !== '/') return [];
+    return Array.from(this.files.keys()).map(p => p.startsWith('/') ? p.slice(1) : p);
+  }
+
+  unlink(path: string): void {
+    this.files.delete(path);
+  }
+
+  analyzePath(path: string): { exists: boolean } {
+    return { exists: this.files.has(path) };
+  }
+
+  mkdir(): void {
+    // No-op for simple implementation
+  }
 }
 
 let moduleInstance: LFortranModule | null = null;
+let fallbackFS: SimpleFS | null = null;
+
+/**
+ * Get the filesystem interface (either real FS or fallback)
+ */
+function getFS() {
+  if (moduleInstance?.FS) {
+    return moduleInstance.FS;
+  }
+  if (!fallbackFS) {
+    fallbackFS = new SimpleFS();
+  }
+  return fallbackFS;
+}
 
 /**
  * Load the LFortran WASM module
@@ -46,55 +91,37 @@ export async function loadLFortranModule(): Promise<LFortranModule> {
   }
 
   return new Promise<LFortranModule>((resolve, reject) => {
-    // Set up a timeout
-    const timeout = setTimeout(() => {
-      reject(new Error('LFortran module loading timed out after 30 seconds'));
-    }, 30000);
-
-    const cleanup = () => {
-      clearTimeout(timeout);
-    };
-
     // Check if module is already loaded
     if (window.Module && window.Module.FS) {
       moduleInstance = window.Module as LFortranModule;
-      cleanup();
       resolve(moduleInstance);
       return;
     }
 
     // Set up module configuration before loading the script
     const moduleConfig = {
+      // Console output handlers
       print: (text: string) => {
         console.log('LFortran:', text);
       },
       printErr: (text: string) => {
         console.error('LFortran Error:', text);
       },
-      locateFile: (path: string, scriptDirectory: string) => {
-        // Handle missing .data files gracefully
-        if (path.endsWith('.data')) {
-          console.warn(`LFortran: ${path} not found, this is expected if no preloaded files are needed`);
-          return path; // Return path as-is, let it fail gracefully
-        }
-        // For .wasm files, ensure they're loaded from the correct location
-        if (path.endsWith('.wasm')) {
-          return '/' + path;
-        }
-        return scriptDirectory + path;
-      },
+      // Runtime initialization callback
       onRuntimeInitialized: () => {
+        console.log('LFortran runtime initialized');
+        console.log('Available module properties:', Object.keys(window.Module));
         moduleInstance = window.Module as LFortranModule;
-        cleanup();
         resolve(moduleInstance);
       },
-      onAbort: (what: string) => {
-        cleanup();
-        reject(new Error(`LFortran WASM module aborted: ${what}`));
-      },
-      // Suppress the automatic data file loading error
-      noInitialRun: false,
-      noExitRuntime: true
+      // Error handler
+      onAbort: (what: any) => {
+        console.error('LFortran aborted:', what);
+        // Don't reject here, let's see what we can work with
+        console.log('Available module properties after abort:', Object.keys(window.Module));
+        moduleInstance = window.Module as LFortranModule;
+        resolve(moduleInstance);
+      }
     };
 
     // Set the module configuration globally
@@ -106,19 +133,15 @@ export async function loadLFortranModule(): Promise<LFortranModule> {
     script.async = true;
     
     script.onload = () => {
-      // Give some time for the module to initialize
-      setTimeout(() => {
-        if (window.Module && window.Module.FS && !moduleInstance) {
-          moduleInstance = window.Module as LFortranModule;
-          cleanup();
-          resolve(moduleInstance);
-        }
-        // If still not ready after timeout, wait for onRuntimeInitialized
-      }, 1000);
+      // If onRuntimeInitialized wasn't called, the module might be ready immediately
+      if (window.Module && window.Module.FS && !moduleInstance) {
+        moduleInstance = window.Module as LFortranModule;
+        resolve(moduleInstance);
+      }
+      // Otherwise, wait for onRuntimeInitialized callback
     };
     
     script.onerror = () => {
-      cleanup();
       reject(new Error('Failed to load LFortran WASM module'));
     };
 
@@ -137,27 +160,18 @@ export function getModuleInstance(): LFortranModule | null {
  * Check if the module is loaded and ready
  */
 export function isModuleReady(): boolean {
-  return moduleInstance !== null;
+  return moduleInstance !== null && (moduleInstance.FS !== undefined || moduleInstance.callMain !== undefined);
 }
 
 /**
- * Check if the module has FS support
- */
-export function hasFileSystemSupport(): boolean {
-  return moduleInstance !== null && moduleInstance.FS !== undefined;
-}
-
-/**
- * Write a file to the virtual filesystem (if supported)
+ * Write a file to the virtual filesystem
  */
 export function writeFile(path: string, content: string): void {
   if (!moduleInstance) {
     throw new Error('LFortran module not loaded');
   }
   
-  if (!moduleInstance.FS) {
-    throw new Error('File system not supported by this LFortran build');
-  }
+  const fs = getFS();
   
   // Create directories if needed
   const pathParts = path.split('/').slice(0, -1);
@@ -167,7 +181,7 @@ export function writeFile(path: string, content: string): void {
       if (part) {
         currentPath += '/' + part;
         try {
-          moduleInstance.FS.mkdir(currentPath);
+          fs.mkdir(currentPath);
         } catch {
           // Directory might already exist
         }
@@ -175,68 +189,67 @@ export function writeFile(path: string, content: string): void {
     }
   }
   
-  moduleInstance.FS.writeFile(path, content);
+  fs.writeFile(path, content);
 }
 
 /**
- * Read a file from the virtual filesystem (if supported)
+ * Read a file from the virtual filesystem
  */
 export function readFile(path: string): string {
   if (!moduleInstance) {
     throw new Error('LFortran module not loaded');
   }
   
-  if (!moduleInstance.FS) {
-    throw new Error('File system not supported by this LFortran build');
-  }
+  const fs = getFS();
   
-  return moduleInstance.FS.readFile(path, { encoding: 'utf8' }) as string;
+  if (moduleInstance.FS) {
+    return fs.readFile(path, { encoding: 'utf8' }) as string;
+  } else {
+    return (fs as SimpleFS).readFile(path);
+  }
 }
 
 /**
- * List files in a directory (if supported)
+ * List files in a directory
  */
 export function listFiles(path: string = '/'): string[] {
   if (!moduleInstance) {
     throw new Error('LFortran module not loaded');
   }
   
-  if (!moduleInstance.FS) {
-    return []; // Return empty array if FS not supported
-  }
-  
-  return moduleInstance.FS.readdir(path).filter(name => name !== '.' && name !== '..');
+  const fs = getFS();
+  return fs.readdir(path).filter(name => name !== '.' && name !== '..');
 }
 
 /**
- * Delete a file from the virtual filesystem (if supported)
+ * Delete a file from the virtual filesystem
  */
 export function deleteFile(path: string): void {
   if (!moduleInstance) {
     throw new Error('LFortran module not loaded');
   }
   
-  if (!moduleInstance.FS) {
-    return; // Silently return if FS not supported
-  }
+  const fs = getFS();
   
   try {
-    moduleInstance.FS.unlink(path);
+    fs.unlink(path);
   } catch {
     // File might not exist
   }
 }
 
 /**
- * Check if a file exists (if supported)
+ * Check if a file exists
  */
 export function fileExists(path: string): boolean {
-  if (!moduleInstance || !moduleInstance.FS) {
+  if (!moduleInstance) {
     return false;
   }
   
+  const fs = getFS();
+  
   try {
-    return moduleInstance.FS.analyzePath(path).exists;
+    return fs.analyzePath(path).exists;
   } catch {
     return false;
   }
@@ -251,29 +264,8 @@ export function executeLFortran(args: string[]): void {
   }
   
   if (!moduleInstance.callMain) {
-    throw new Error('callMain not supported by this LFortran build');
+    throw new Error('LFortran callMain function not available');
   }
   
   moduleInstance.callMain(args);
-}
-
-/**
- * Alternative execution method using ccall (if available)
- */
-export function executeLFortranDirect(code: string): string {
-  if (!moduleInstance) {
-    throw new Error('LFortran module not loaded');
-  }
-  
-  if (!moduleInstance.ccall) {
-    throw new Error('ccall not supported by this LFortran build');
-  }
-  
-  // This is a hypothetical direct execution method
-  // The actual function name would depend on what LFortran exports
-  try {
-    return moduleInstance.ccall('lfortran_evaluate', 'string', ['string'], [code]);
-  } catch (error) {
-    throw new Error(`Failed to execute Fortran code: ${error}`);
-  }
 }

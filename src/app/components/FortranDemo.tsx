@@ -4,14 +4,12 @@ import React, { useState, useCallback } from "react";
 import {
   loadLFortranModule,
   isModuleReady,
-  hasFileSystemSupport,
   writeFile,
   readFile,
   listFiles,
   deleteFile,
   fileExists,
-  executeLFortran,
-  executeLFortranDirect
+  executeLFortran
 } from "@/lib/lfortran-loader";
 
 /**
@@ -21,33 +19,22 @@ import {
 
 export default function FortranDemo() {
   const [moduleReady, setModuleReady] = useState(false);
-  const [hasFS, setHasFS] = useState(false);
   const [loadingMsg, setLoadingMsg] = useState("Click 'Load LFortran' to start");
   const [source, setSource] = useState(
 `program hello_world
   implicit none
   integer :: i
   
-  print *, "Hello from LFortran!"
-  print *, "Computing factorial of 5:"
+  ! Create a data file
+  open(unit=10, file="output.dat", status="replace")
   
-  i = 5
-  print *, i, "! =", factorial(i)
+  do i = 1, 10
+     write(10, *) "Line", i, "- Hello from Fortran!"
+  end do
   
-contains
+  close(10)
   
-  function factorial(n) result(result)
-    implicit none
-    integer, intent(in) :: n
-    integer :: result
-    integer :: i
-    
-    result = 1
-    do i = 1, n
-      result = result * i
-    end do
-  end function factorial
-  
+  print *, "Program completed successfully!"
 end program hello_world`
   );
   
@@ -58,17 +45,11 @@ end program hello_world`
   const [consoleOutput, setConsoleOutput] = useState("");
 
   const refreshFileList = useCallback(() => {
-    if (!hasFileSystemSupport()) {
-      setFsFiles([]);
-      return;
-    }
-    
     try {
       const files = listFiles('/');
       setFsFiles(files);
     } catch (err) {
       console.error('Failed to list files:', err);
-      setFsFiles([]);
     }
   }, []);
 
@@ -77,37 +58,11 @@ end program hello_world`
     setError(null);
     
     try {
-      console.log("Starting LFortran module load...");
       await loadLFortranModule();
-      
-      // Check if the module is ready
-      if (isModuleReady()) {
-        setModuleReady(true);
-        
-        // Check if FS is supported
-        const fsSupported = hasFileSystemSupport();
-        setHasFS(fsSupported);
-        
-        if (fsSupported) {
-          setLoadingMsg("LFortran loaded with file system support!");
-          refreshFileList();
-        } else {
-          setLoadingMsg("LFortran loaded (no file system - direct execution mode)");
-        }
-        
-        console.log("LFortran module loaded and ready!");
-        
-        // Log available module functions for debugging
-        const wasmModule = window.Module;
-        console.log("Available module functions:", Object.keys(wasmModule || {}));
-        console.log("FS available:", !!wasmModule?.FS);
-        console.log("callMain available:", !!wasmModule?.callMain);
-        console.log("ccall available:", !!wasmModule?.ccall);
-      } else {
-        throw new Error("Module loaded but not ready");
-      }
+      setModuleReady(true);
+      setLoadingMsg("LFortran loaded successfully!");
+      refreshFileList();
     } catch (err) {
-      console.error("Failed to load LFortran:", err);
       setError(err instanceof Error ? err.message : String(err));
       setLoadingMsg("Failed to load LFortran");
     }
@@ -125,8 +80,18 @@ end program hello_world`
     setConsoleOutput("");
 
     try {
-      console.log("Starting code execution...");
-      
+      // Clean up old files
+      try {
+        deleteFile('/program.f90');
+        deleteFile('/program');
+        deleteFile('/output.dat');
+      } catch {
+        // Files might not exist
+      }
+
+      // Write the source code
+      writeFile('/program.f90', source);
+
       // Capture console output
       let capturedOutput = "";
       const originalConsoleLog = console.log;
@@ -134,7 +99,7 @@ end program hello_world`
       
       console.log = (...args) => {
         const message = args.join(' ');
-        if (!message.includes('LFortran:') && !message.includes('Available module')) {
+        if (!message.includes('LFortran:')) { // Don't capture our own debug messages
           capturedOutput += message + '\n';
         }
         originalConsoleLog(...args);
@@ -142,106 +107,97 @@ end program hello_world`
       
       console.error = (...args) => {
         const message = args.join(' ');
-        if (!message.includes('LFortran Error:')) {
+        if (!message.includes('LFortran Error:')) { // Don't capture our own debug messages
           capturedOutput += 'ERROR: ' + message + '\n';
         }
         originalConsoleError(...args);
       };
 
       try {
-        if (hasFileSystemSupport()) {
-          // File system mode - write to files and execute
-          console.log("Using file system mode");
+        // Try different LFortran execution methods
+        // The exact method depends on how LFortran WASM was built
+        
+        console.log('Attempting to execute LFortran...');
+        
+        try {
+          // Method 1: Try to run directly with --run flag
+          console.log('Trying method 1: --run flag');
+          executeLFortran(['--run', '/program.f90']);
+        } catch (e1) {
+          console.log('Method 1 failed:', e1);
           
-          // Clean up old files
           try {
-            deleteFile('/program.f90');
-            deleteFile('/program');
-            deleteFile('/output.dat');
-          } catch {
-            // Files might not exist
-          }
-
-          // Write the source code
-          writeFile('/program.f90', source);
-
-          // Try to compile and run the program
-          try {
-            executeLFortran(['--run', '/program.f90']);
-          } catch {
-            try {
-              executeLFortran(['/program.f90', '-o', '/program']);
-              if (fileExists('/program')) {
-                executeLFortran(['/program']);
-              }
-            } catch {
-              executeLFortran(['/program.f90']);
-            }
-          }
-          
-          // Try to read output file if it exists
-          let outputContent = "";
-          if (fileExists('/output.dat')) {
-            outputContent = readFile('/output.dat');
-          }
-          
-          setOutput(outputContent || "No output file generated");
-          
-        } else {
-          // Direct execution mode - try alternative approaches
-          console.log("Using direct execution mode (no FS)");
-          
-          // Try different execution methods
-          try {
-            // Method 1: Try direct evaluation if available
-            if (window.Module?.ccall) {
-              console.log("Attempting ccall execution");
-              const result = executeLFortranDirect(source);
-              setOutput(result);
+            // Method 2: Try compile then execute
+            console.log('Trying method 2: compile + execute');
+            executeLFortran(['/program.f90', '-o', '/program']);
+            if (fileExists('/program')) {
+              executeLFortran(['/program']);
             } else {
-              // Method 2: Try callMain with code as argument
-              console.log("Attempting callMain execution");
-              executeLFortran(['-c', source]);
-              setOutput("Code executed (output in console)");
+              console.log('Compiled program not found in filesystem');
             }
-          } catch (directError) {
-            console.warn("Direct execution failed, trying alternative:", directError);
-            // Method 3: Try simple evaluation
+          } catch (e2) {
+            console.log('Method 2 failed:', e2);
+            
             try {
-              executeLFortran(['--eval', source]);
-              setOutput("Code evaluated (output in console)");
-            } catch {
-              throw new Error("No supported execution method available");
+              // Method 3: Try direct execution (some builds interpret directly)
+              console.log('Trying method 3: direct execution');
+              executeLFortran(['/program.f90']);
+            } catch (e3) {
+              console.log('Method 3 failed:', e3);
+              
+              // Method 4: Try with -e flag
+              try {
+                console.log('Trying method 4: -e flag');
+                executeLFortran(['-e', '/program.f90']);
+              } catch {
+                console.log('All execution methods failed');
+                throw new Error('Unable to execute Fortran program. LFortran may not support the expected command-line interface.');
+              }
             }
           }
         }
         
-        setConsoleOutput(capturedOutput || "Program executed successfully");
+        // Small delay to allow any file operations to complete
+        await new Promise(resolve => setTimeout(resolve, 200));
+        
+        // Try to read output file if it exists
+        let outputContent = "";
+        if (fileExists('/output.dat')) {
+          outputContent = readFile('/output.dat');
+        } else {
+          // Check for other common output files
+          const files = listFiles('/');
+          const outputFiles = files.filter(f => 
+            f.endsWith('.dat') || 
+            f.endsWith('.out') || 
+            f.endsWith('.txt') ||
+            f === 'output'
+          );
+          
+          if (outputFiles.length > 0) {
+            outputContent = readFile('/' + outputFiles[0]);
+          }
+        }
+        
+        setOutput(outputContent || "No output file generated");
+        setConsoleOutput(capturedOutput || "Program executed (no console output)");
         
       } finally {
         console.log = originalConsoleLog;
         console.error = originalConsoleError;
       }
 
-      // Refresh file list if FS is available
-      if (hasFileSystemSupport()) {
-        refreshFileList();
-      }
+      refreshFileList();
       
     } catch (err) {
-      console.error("Execution error:", err);
       setError(err instanceof Error ? err.message : String(err));
+      setConsoleOutput("Execution failed: " + (err instanceof Error ? err.message : String(err)));
     } finally {
       setIsRunning(false);
     }
   }, [source, refreshFileList]);
 
   const downloadFile = useCallback((filename: string) => {
-    if (!hasFileSystemSupport()) {
-      setError("File system not supported - cannot download files");
-      return;
-    }
-    
     try {
       const content = readFile('/' + filename);
       const blob = new Blob([content], { type: 'text/plain' });
@@ -259,11 +215,6 @@ end program hello_world`
   }, []);
 
   const viewFile = useCallback((filename: string) => {
-    if (!hasFileSystemSupport()) {
-      setError("File system not supported - cannot view files");
-      return;
-    }
-    
     try {
       const content = readFile('/' + filename);
       setOutput(content);
@@ -275,12 +226,6 @@ end program hello_world`
   const handleFileUpload = useCallback(async (e: React.ChangeEvent<HTMLInputElement>) => {
     const files = e.target.files;
     if (!files || files.length === 0) return;
-    
-    if (!hasFileSystemSupport()) {
-      setError("File system not supported - cannot upload files");
-      e.target.value = '';
-      return;
-    }
     
     const file = files[0];
     try {
@@ -339,21 +284,19 @@ end program hello_world`
                   {isRunning ? 'Running...' : 'Compile & Run'}
                 </button>
 
-                <label className="px-4 py-2 bg-gray-600 text-white rounded-lg cursor-pointer hover:bg-gray-700 transition-colors disabled:bg-gray-400">
+                <label className="px-4 py-2 bg-gray-600 text-white rounded-lg cursor-pointer hover:bg-gray-700 transition-colors">
                   Upload File
                   <input
                     type="file"
                     accept=".f90,.f,.for,.fortran"
                     onChange={handleFileUpload}
                     className="hidden"
-                    disabled={!hasFileSystemSupport()}
                   />
                 </label>
 
                 <button
                   onClick={refreshFileList}
-                  disabled={!hasFileSystemSupport()}
-                  className="px-4 py-2 bg-yellow-600 text-white rounded-lg hover:bg-yellow-700 transition-colors disabled:bg-gray-400"
+                  className="px-4 py-2 bg-yellow-600 text-white rounded-lg hover:bg-yellow-700 transition-colors"
                 >
                   Refresh Files
                 </button>
@@ -372,19 +315,9 @@ end program hello_world`
               <div>
                 <h3 className="text-lg font-semibold text-gray-900 mb-3">
                   Virtual Filesystem
-                  {!hasFileSystemSupport() && (
-                    <span className="text-sm font-normal text-orange-600 ml-2">
-                      (Not supported by this build)
-                    </span>
-                  )}
                 </h3>
                 <div className="bg-gray-50 border border-gray-300 rounded-lg p-4 h-48 overflow-auto">
-                  {!hasFileSystemSupport() ? (
-                    <p className="text-gray-500 text-sm">
-                      File system not available in this LFortran build.
-                      Code output will appear in the console section below.
-                    </p>
-                  ) : fsFiles.length === 0 ? (
+                  {fsFiles.length === 0 ? (
                     <p className="text-gray-500 text-sm">No files in filesystem</p>
                   ) : (
                     <div className="space-y-2">
@@ -445,22 +378,11 @@ end program hello_world`
             <h3 className="text-lg font-semibold text-blue-900 mb-2">How to use:</h3>
             <ol className="list-decimal list-inside text-sm text-blue-800 space-y-1">
               <li>Click &quot;Load LFortran&quot; to initialize the WebAssembly module</li>
-              <li>Write your Fortran code in the editor</li>
+              <li>Write your Fortran code in the editor (or upload a .f90 file)</li>
               <li>Click &quot;Compile &amp; Run&quot; to execute your program</li>
-              <li>View the output in the console section</li>
-              {hasFileSystemSupport() && (
-                <li>Upload .f90 files and download generated files using the filesystem panel</li>
-              )}
+              <li>View the output in the console or check generated files</li>
+              <li>Download any generated files using the filesystem panel</li>
             </ol>
-            {!hasFileSystemSupport() && moduleReady && (
-              <div className="mt-3 p-3 bg-orange-50 border border-orange-200 rounded">
-                <p className="text-sm text-orange-800">
-                  <strong>Note:</strong> This LFortran build doesn&apos;t support file operations. 
-                  Your code will be executed directly and output will appear in the console.
-                  File I/O operations in your Fortran code may not work as expected.
-                </p>
-              </div>
-            )}
           </div>
         </div>
       </div>
